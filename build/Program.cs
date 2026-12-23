@@ -307,6 +307,32 @@ public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildCon
             return;
         }
 
+        var (requirementsOutput, _) = await context.ProcessAsync(
+            ghSettings,
+            new ProcessArgumentBuilder()
+                .Append("pr")
+                .Append("view")
+                .Append(branchName)
+                .AppendSwitch("--json", "reviewDecision,statusCheckRollup")
+                .AppendSwitch(
+                    "--jq",
+                    "(.reviewDecision == \"REVIEW_REQUIRED\" or .reviewDecision == \"APPROVED\") and (.statusCheckRollup | length > 0)"
+                ),
+            captureOutput: true
+        );
+
+        using var requirementsReader = requirementsOutput
+            ?? throw new InvalidOperationException("Could not read the pull request review and check status.");
+        var requirementsPresent = (await requirementsReader.ReadToEndAsync()).Trim()
+            .Equals("true", StringComparison.OrdinalIgnoreCase);
+        if (!requirementsPresent)
+        {
+            context.Log.Warning(
+                "Not requesting auto-merge because the PR has no visible review requirement and completed check runs. Configure main branch protections to require approvals and checks first."
+            );
+            return;
+        }
+
         context.Log.Information("Enabling auto-merge for the version entry pull request...");
         await context.ProcessAsync(
             ghSettings,

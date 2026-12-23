@@ -48,7 +48,7 @@ This workflow:
 1. fetches the steam app info for the target game.
 2. fetches the available NuGet package versions for the target game.
 3. if the current game version is not recognised (present in the game's `metadata.json`), a pull request is opened to add the version entry. The workflow reads SteamDB's per-app patch-note RSS feed, matches the exact build ID, and fills in `gameVersion` when the matching item's title or description contains one unique, labeled semantic version (`Patch Notes`, `Version`, or `V`). If it cannot identify one unambiguously, the PR remains open for manual completion.
-   When a version is identified, the workflow requests GitHub Auto-merge; GitHub merges only after the repository's required checks and approvals pass. This requires Auto-merge to be enabled in repository settings and branch protection rules to require the intended checks and approvals.
+   When a version is identified, the workflow requests GitHub Auto-merge only when the PR shows a review requirement and check runs. GitHub then waits for the repository's required checks and approvals. If those signals are absent, the PR stays open for manual handling. Auto-merge must be enabled in repository settings, with branch protection requiring the intended checks and approvals.
 4. dispatches the `updateGameVersionPackage` workflow for all game versions found in `metadata.json` that were not found on NuGet.
 
 ### `updateGameVersionPacakge`
