@@ -1,0 +1,17 @@
+{
+  "buildId": 27601606,
+  "timeUpdated": 1797956227,
+  "gameVersion": "",
+  "depots": [
+    {
+      "depotId": 2124121,
+      "manifestId": 6512980088192152256
+    }
+  ],
+  "frameworkTargets": [
+    {
+      "tfm": "netstandard2.0",
+      "dependencies": []
+    }
+  ]
+}
