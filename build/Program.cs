@@ -11,6 +11,8 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
+using System.Xml.Linq;
 using BepInEx.AssemblyPublicizer;
 using Build.Schema;
 using Build.Tasks;
@@ -213,26 +215,50 @@ public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildCon
     };
 
     private static readonly Regex PatchNotesVersionPattern = new(
-        $@"\bPatch\s+Notes\s+(?<version>{SemanticVersionPattern})(?![0-9A-Za-z.+-])",
+        $@"\b(?:Patch\s+Notes|Version|V)\s*(?:[:\-]\s*)?v?(?<version>{SemanticVersionPattern})(?![0-9A-Za-z.+-])",
         RegexOptions.IgnoreCase | RegexOptions.Compiled
     );
 
-    private static readonly Regex PatchNotesTitlePattern = new(
-        @"<(?<tag>title|h1)\b[^>]*>(?<title>.*?)</\k<tag>\s*>",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled
+    private static readonly Regex PatchNotesBuildIdPattern = new(
+        @"(?:/patchnotes/|build#)(?<buildId>\d+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled
     );
 
-    private static string? ExtractGameVersionFromPatchNotes(string pageContent)
+    private static string? ExtractGameVersionFromPatchNotesFeed(string feedContent, int buildId)
     {
-        var versions = PatchNotesTitlePattern.Matches(pageContent)
-            .SelectMany(titleMatch =>
+        var matchingItems = XDocument.Parse(feedContent)
+            .Descendants()
+            .Where(element => element.Name.LocalName.Equals("item", StringComparison.OrdinalIgnoreCase))
+            .Where(item =>
             {
-                var titleText = WebUtility.HtmlDecode(
-                    Regex.Replace(titleMatch.Groups["title"].Value, "<[^>]*>", " ")
-                );
-                return PatchNotesVersionPattern.Matches(titleText)
-                    .Select(versionMatch => versionMatch.Groups["version"].Value);
+                var link = item.Elements()
+                    .FirstOrDefault(element => element.Name.LocalName.Equals("link", StringComparison.OrdinalIgnoreCase))
+                    ?.Value ?? "";
+                var guid = item.Elements()
+                    .FirstOrDefault(element => element.Name.LocalName.Equals("guid", StringComparison.OrdinalIgnoreCase))
+                    ?.Value ?? "";
+
+                return PatchNotesBuildIdPattern.Matches($"{link} {guid}")
+                    .Any(match =>
+                        int.TryParse(match.Groups["buildId"].Value, out var itemBuildId) &&
+                        itemBuildId == buildId
+                    );
             })
+            .ToArray();
+
+        var versions = matchingItems
+            .SelectMany(item => item.Elements()
+                .Where(element =>
+                    element.Name.LocalName.Equals("title", StringComparison.OrdinalIgnoreCase) ||
+                    element.Name.LocalName.Equals("description", StringComparison.OrdinalIgnoreCase)
+                )
+                .SelectMany(element =>
+                {
+                    var text = WebUtility.HtmlDecode(Regex.Replace(element.Value, "<[^>]*>", " "));
+                    return PatchNotesVersionPattern.Matches(text)
+                        .Select(match => match.Groups["version"].Value);
+                })
+            )
             .Distinct(StringComparer.Ordinal)
             .ToArray();
 
@@ -241,6 +267,15 @@ public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildCon
 
     private async Task RequestAutoMerge(BuildContext context, string branchName)
     {
+        var workflowRef = Environment.GetEnvironmentVariable("GITHUB_REF", EnvironmentVariableTarget.Process);
+        if (!string.Equals(workflowRef, "refs/heads/main", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Log.Warning(
+                $"Skipping auto-merge because this workflow is running from '{workflowRef ?? "an unknown ref"}', not main."
+            );
+            return;
+        }
+
         var repository = Environment.GetEnvironmentVariable("GITHUB_REPOSITORY", EnvironmentVariableTarget.Process);
         if (string.IsNullOrWhiteSpace(repository))
             throw new InvalidOperationException("GITHUB_REPOSITORY is not set.");
@@ -370,43 +405,59 @@ public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildCon
         await RequestAutoMerge(context, branchName);
     }
 
-    private async Task<string?> FetchGameVersion(BuildContext context, int buildId, string patchNotesUrl)
+    private async Task<string?> FetchGameVersion(BuildContext context, int appId, int buildId)
     {
+        var feedUrl = $"https://steamdb.info/api/PatchnotesRSS/?appid={appId}";
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, patchNotesUrl);
+            using var request = new HttpRequestMessage(HttpMethod.Get, feedUrl);
             request.Headers.UserAgent.ParseAdd("Sulfur.GameLibs.Steam/1.0");
 
             using var response = await PatchNotesHttpClient.SendAsync(request);
-            response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode)
+            {
+                context.Log.Warning(
+                    $"SteamDB patch-note RSS returned {(int)response.StatusCode} {response.ReasonPhrase} for app {appId}."
+                );
+                return null;
+            }
 
-            var pageContent = await response.Content.ReadAsStringAsync();
-            var gameVersion = ExtractGameVersionFromPatchNotes(pageContent);
+            var feedContent = await response.Content.ReadAsStringAsync();
+            var gameVersion = ExtractGameVersionFromPatchNotesFeed(feedContent, buildId);
 
             if (gameVersion is null)
             {
                 context.Log.Warning(
-                    $"Could not uniquely identify a semantic game version in SteamDB patch notes for build {buildId}."
+                    $"Could not find one unique labeled semantic version for build {buildId} in the SteamDB RSS feed for app {appId}."
                 );
             }
             else
             {
-                context.Log.Information($"Identified game version {gameVersion} for build {buildId} from SteamDB.");
+                context.Log.Information(
+                    $"Identified game version {gameVersion} for build {buildId} from the SteamDB RSS feed."
+                );
             }
 
             return gameVersion;
         }
+        catch (XmlException exception)
+        {
+            context.Log.Warning(
+                $"Could not parse SteamDB patch-note RSS for app {appId}: {exception.Message}"
+            );
+            return null;
+        }
         catch (HttpRequestException exception)
         {
             context.Log.Warning(
-                $"Could not fetch SteamDB patch notes for build {buildId}: {exception.Message}"
+                $"Could not fetch SteamDB patch-note RSS for app {appId}: {exception.Message}"
             );
             return null;
         }
         catch (TaskCanceledException exception)
         {
             context.Log.Warning(
-                $"Timed out fetching SteamDB patch notes for build {buildId}: {exception.Message}"
+                $"Timed out fetching SteamDB patch-note RSS for app {appId}: {exception.Message}"
             );
             return null;
         }
@@ -447,7 +498,11 @@ public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildCon
         if (publicBranchInfo == null) throw new Exception("Current public branch info not found.");
         
         var patchNotesUrl = $"https://steamdb.info/patchnotes/{publicBranchInfo.BuildId}/";
-        var gameVersion = await FetchGameVersion(context, publicBranchInfo.BuildId, patchNotesUrl);
+        var gameVersion = await FetchGameVersion(
+            context,
+            context.GameMetadata.Steam.AppId,
+            publicBranchInfo.BuildId
+        );
         var branchName = $"{context.GameDirectory.GetDirectoryName()}-build-{publicBranchInfo.BuildId}";
         await context.ProcessAsync(
             new CommandSettings
