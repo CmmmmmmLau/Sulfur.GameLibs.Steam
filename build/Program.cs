@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -202,6 +204,214 @@ public sealed class PrepareTask : AsyncFrostingTaskBase<BuildContext>
 [IsDependentOn(typeof(FetchSteamAppInfoTask))]
 public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildContext>
 {
+    private const string SemanticVersionPattern =
+        @"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?";
+
+    private static readonly HttpClient PatchNotesHttpClient = new()
+    {
+        Timeout = TimeSpan.FromSeconds(20),
+    };
+
+    private static readonly Regex PatchNotesVersionPattern = new(
+        $@"\bPatch\s+Notes\s+(?<version>{SemanticVersionPattern})(?![0-9A-Za-z.+-])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled
+    );
+
+    private static readonly Regex PatchNotesTitlePattern = new(
+        @"<(?<tag>title|h1)\b[^>]*>(?<title>.*?)</\k<tag>\s*>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled
+    );
+
+    private static string? ExtractGameVersionFromPatchNotes(string pageContent)
+    {
+        var versions = PatchNotesTitlePattern.Matches(pageContent)
+            .SelectMany(titleMatch =>
+            {
+                var titleText = WebUtility.HtmlDecode(
+                    Regex.Replace(titleMatch.Groups["title"].Value, "<[^>]*>", " ")
+                );
+                return PatchNotesVersionPattern.Matches(titleText)
+                    .Select(versionMatch => versionMatch.Groups["version"].Value);
+            })
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        return versions.Length == 1 ? versions[0] : null;
+    }
+
+    private async Task RequestAutoMerge(BuildContext context, string branchName)
+    {
+        var repository = Environment.GetEnvironmentVariable("GITHUB_REPOSITORY", EnvironmentVariableTarget.Process);
+        if (string.IsNullOrWhiteSpace(repository))
+            throw new InvalidOperationException("GITHUB_REPOSITORY is not set.");
+
+        var ghSettings = new CommandSettings
+        {
+            ToolName = "gh",
+            ToolExecutableNames = new[] { "gh", "gh.exe" },
+        };
+        var (settingsOutput, _) = await context.ProcessAsync(
+            ghSettings,
+            new ProcessArgumentBuilder()
+                .Append("api")
+                .Append($"repos/{repository}")
+                .AppendSwitch("--jq", ".allow_auto_merge"),
+            captureOutput: true
+        );
+
+        using var settingsReader = settingsOutput
+            ?? throw new InvalidOperationException("Could not read the repository Auto-merge setting.");
+        var autoMergeEnabled = (await settingsReader.ReadToEndAsync()).Trim()
+            .Equals("true", StringComparison.OrdinalIgnoreCase);
+
+        if (!autoMergeEnabled)
+        {
+            context.Log.Warning(
+                "GitHub Auto-merge is disabled for this repository. Enable it in repository settings; the PR is ready but will not be auto-merged yet."
+            );
+            return;
+        }
+
+        context.Log.Information("Enabling auto-merge for the version entry pull request...");
+        await context.ProcessAsync(
+            ghSettings,
+            new ProcessArgumentBuilder()
+                .Append("pr")
+                .Append("merge")
+                .Append(branchName)
+                .Append("--auto")
+                .Append("--merge")
+        );
+    }
+
+    private async Task<GameVersionEntry> ReadRemoteVersionEntry(
+        BuildContext context,
+        string branchName,
+        int buildId
+    )
+    {
+        var filePath = $"Games/{context.GameDirectory.GetDirectoryName()}/versions/{buildId}.json";
+        var (versionOutput, _) = await context.ProcessAsync(
+            new CommandSettings
+            {
+                ToolName = "git",
+                ToolExecutableNames = new[] { "git", "git.exe" },
+            },
+            new ProcessArgumentBuilder()
+                .Append("show")
+                .Append($"origin/{branchName}:{filePath}"),
+            captureOutput: true
+        );
+
+        using var versionReader = versionOutput
+            ?? throw new InvalidOperationException($"Could not read version entry for build {buildId}.");
+        var versionJson = await versionReader.ReadToEndAsync();
+        return JsonSerializer.Deserialize<GameVersionEntry>(versionJson)
+            ?? throw new ArgumentException($"Game version {buildId} could not be deserialized.");
+    }
+
+    private async Task UpdateExistingVersionPullRequest(
+        BuildContext context,
+        string branchName,
+        GameVersionEntry versionEntry,
+        string gameVersion
+    )
+    {
+        if (!string.IsNullOrWhiteSpace(versionEntry.GameVersion))
+        {
+            if (versionEntry.GameVersion.Equals(gameVersion, StringComparison.Ordinal))
+            {
+                await RequestAutoMerge(context, branchName);
+            }
+            else
+            {
+                context.Log.Warning(
+                    $"The existing PR for build {versionEntry.BuildId} has game version {versionEntry.GameVersion}, which differs from SteamDB's {gameVersion}; leaving it for manual review."
+                );
+            }
+
+            return;
+        }
+
+        context.Log.Information($"Filling in game version {gameVersion} on the existing PR...");
+        await context.ProcessAsync(
+            new CommandSettings
+            {
+                ToolName = "git",
+                ToolExecutableNames = new[] { "git", "git.exe" },
+            },
+            new ProcessArgumentBuilder()
+                .Append("checkout")
+                .Append("--force")
+                .Append("-B")
+                .Append(branchName)
+                .Append($"origin/{branchName}")
+        );
+
+        versionEntry.GameVersion = gameVersion;
+        await SerializeGameVersion(context, versionEntry);
+        context.GitAdd(
+            context.RootDirectory,
+            context.GameDirectory.CombineWithFilePath($"versions/{versionEntry.BuildId}.json")
+        );
+        context.InferredGitCommit($"set game version {gameVersion} for build {versionEntry.BuildId}");
+        context.Command(
+            new CommandSettings
+            {
+                ToolName = "git",
+                ToolExecutableNames = new[] { "git", "git.exe" },
+            },
+            new ProcessArgumentBuilder()
+                .Append("push")
+                .Append("origin")
+                .Append(branchName)
+        );
+
+        await RequestAutoMerge(context, branchName);
+    }
+
+    private async Task<string?> FetchGameVersion(BuildContext context, int buildId, string patchNotesUrl)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, patchNotesUrl);
+            request.Headers.UserAgent.ParseAdd("Sulfur.GameLibs.Steam/1.0");
+
+            using var response = await PatchNotesHttpClient.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+
+            var pageContent = await response.Content.ReadAsStringAsync();
+            var gameVersion = ExtractGameVersionFromPatchNotes(pageContent);
+
+            if (gameVersion is null)
+            {
+                context.Log.Warning(
+                    $"Could not uniquely identify a semantic game version in SteamDB patch notes for build {buildId}."
+                );
+            }
+            else
+            {
+                context.Log.Information($"Identified game version {gameVersion} for build {buildId} from SteamDB.");
+            }
+
+            return gameVersion;
+        }
+        catch (HttpRequestException exception)
+        {
+            context.Log.Warning(
+                $"Could not fetch SteamDB patch notes for build {buildId}: {exception.Message}"
+            );
+            return null;
+        }
+        catch (TaskCanceledException exception)
+        {
+            context.Log.Warning(
+                $"Timed out fetching SteamDB patch notes for build {buildId}: {exception.Message}"
+            );
+            return null;
+        }
+    }
+
     private async Task SerializeGameMetadata(BuildContext context)
     {
         context.Log.Information("Serializing modified game metadata ...");
@@ -220,7 +430,7 @@ public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildCon
     {
         context.Log.Information($"Serializing game version entry for build {gameVersionEntry.BuildId} ...");
         var versionsPath = context.GameDirectory.Combine("versions");
-        await using FileStream versionDataStream = File.OpenWrite(versionsPath.CombineWithFilePath($"{gameVersionEntry.BuildId}.json").FullPath);
+        await using FileStream versionDataStream = File.Create(versionsPath.CombineWithFilePath($"{gameVersionEntry.BuildId}.json").FullPath);
         await JsonSerializer.SerializeAsync(
             versionDataStream, 
             gameVersionEntry, 
@@ -236,6 +446,8 @@ public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildCon
         var publicBranchInfo = context.GameAppInfo.Branches["public"];
         if (publicBranchInfo == null) throw new Exception("Current public branch info not found.");
         
+        var patchNotesUrl = $"https://steamdb.info/patchnotes/{publicBranchInfo.BuildId}/";
+        var gameVersion = await FetchGameVersion(context, publicBranchInfo.BuildId, patchNotesUrl);
         var branchName = $"{context.GameDirectory.GetDirectoryName()}-build-{publicBranchInfo.BuildId}";
         await context.ProcessAsync(
             new CommandSettings
@@ -251,16 +463,25 @@ public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildCon
         var branches = context.GitBranches(context.RootDirectory);
         if (branches.Any(branch => branch.FriendlyName == $"origin/{branchName}"))
         {
-            Console.WriteLine("Version entry branch already exists on 'origin', assuming pull request is already open.");
+            if (gameVersion is not null)
+            {
+                var existingVersion = await ReadRemoteVersionEntry(context, branchName, publicBranchInfo.BuildId);
+                await UpdateExistingVersionPullRequest(context, branchName, existingVersion, gameVersion);
+            }
+            else
+            {
+                Console.WriteLine("Version entry branch already exists on 'origin', and no unique game version was found.");
+            }
+
             return;
         }
 
-        context.Log.Information("Adding new (partial) version entry to game metadata ...");
+        context.Log.Information("Adding new version entry to game metadata ...");
         var newVersionEntry = new GameVersionEntry
         {
             BuildId = publicBranchInfo.BuildId,
             TimeUpdated = publicBranchInfo.TimeUpdated,
-            GameVersion = "",
+            GameVersion = gameVersion ?? "",
             Depots = context.GameMetadata.Steam.DistributionDepots.Select(depotPair => depotPair.Value.DepotId)
                 .Select(depotId => context.GameAppInfo.Depots[depotId])
                 .Select(depot => new SteamGameDepotVersion {
@@ -308,15 +529,23 @@ public sealed class HandleUnknownSteamBuildTask : AsyncFrostingTaskBase<BuildCon
                 .AppendSwitch("--title", $"\"[{context.GameDirectory.GetDirectoryName()}] Version entry - Build {publicBranchInfo.BuildId}\"")
                 .AppendSwitch(
                     "--body", 
-                    $"\"Contains partially patched `metadata.json` for {context.GameAppInfo.Name} build {publicBranchInfo.BuildId}.\n" + 
-                    $"Game version number must be populated before merging.\n" + 
-                    $"Game version number can likely be inferred from " + 
-                    $"[Patchnotes for {context.GameAppInfo.Name} - SteamDB](https://steamdb.info/app/{context.GameMetadata.Steam.AppId}/patchnotes/)\""
+                        $"\"Contains a version entry for {context.GameAppInfo.Name} build {publicBranchInfo.BuildId}.\n" +
+                        (gameVersion is null
+                            ? $"Could not uniquely identify a game version from the [SteamDB patch notes]({patchNotesUrl}); populate `gameVersion` manually before merging.\n"
+                            : $"Detected game version `{gameVersion}` from the [SteamDB patch notes]({patchNotesUrl}). Auto-merge will be requested when enabled and will wait for required checks and approvals.\n") +
+                    $"\""
                 )
                 .AppendSwitch("--head", branchName)
         );
 
-        context.Log.Warning("Version number for new build is unknown. Opened pull request to resolve.");
+        if (gameVersion is not null)
+        {
+            await RequestAutoMerge(context, branchName);
+        }
+        else
+        {
+            context.Log.Warning("Version number for new build is unknown. Opened pull request for manual resolution.");
+        }
     }
     
     public override async Task RunAsync(BuildContext context)
